@@ -1,0 +1,12 @@
+data/
+runtime/*.dll
+runtime/system/
+runtime/downloads.jsonl
+*.sav
+*.gba
+*.nds
+*.sqlite*
+*.zip
+__pycache__/
+*.pyc
+

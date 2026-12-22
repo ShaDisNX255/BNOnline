@@ -1,0 +1,21 @@
+BN ONLINE - PHASE 3
+====================
+1. Close Phase 2 clients and stop the Phase 2 server.
+2. Extract this folder next to BN-Online-Phase-2.
+3. Run Prepare-Phase3.cmd. It copies accounts, REAL save history,
+   and working emulator DLLs into the new folder. Nothing is overwritten.
+4. Run Start-Server.cmd and leave its console open.
+5. Run Start-Client.cmd. Select Controls to remap keys/gamepad.
+   Check Remember password on this PC if desired. ROM path and last slot
+   are remembered after successful sign-in.
+6. Play a saved slot. Save and verify the server receipt.
+7. Create a SECOND account in the local browser registration page.
+   Open a second client with that account (same server). Progress each
+   account to the same map, then walk them nearby. You should see each
+   other's colored marker and name.
+8. Test a map transition, menu, battle, disconnect and reconnect.
+
+Markers are deliberate temporary original geometry, not copied sprites.
+Send the console's "Read-only work RAM mapped" and "Presence map" lines
+if markers do not show. See README.md for more tests and recovery.
+This remains LOCAL ONLY. Don't expose port 8765 publicly.

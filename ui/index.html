@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#112439">
+<title>BN Online · Save lab</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/lab.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="wide">
+    <div class="brand"><svg width="35" height="35" viewBox="0 0 36 36" aria-hidden="true">
+      <path d="M0 10 10 0H36V26L26 36H0Z" fill="#53edcb"/>
+      <path d="M8 24l7-7h6l7-7M8 10h4v4M28 26h-4v-4" fill="none" stroke="#132940" stroke-width="3.5"/>
+    </svg>BN Online<span>Save lab</span></div>
+    <div class="status" id="status" role="status">Connecting</div>
+  </div>
+</header>
+<main class="wide">
+  <div id="offline" role="status" hidden>Connection lost. All changes are paused. Restart the local server to reconnect.</div>
+  <div class="auth" id="auth">
+    <section class="intro">
+      <div class="eyebrow">LOCAL TEST &nbsp; / &nbsp; 00</div>
+      <h1>Save <br>terminal<span>.</span></h1>
+      <p>Try three independent saves, interrupt a purchase and check the receipt after reconnecting.</p>
+      <div class="illustration" aria-hidden="true"><i>01</i><i>02</i><i>03</i></div>
+    </section>
+    <section class="login panel">
+      <div class="tabs">
+        <button type="button" id="register" aria-pressed="true">Create account</button>
+        <button type="button" id="login" aria-pressed="false">Sign in</button>
+      </div>
+      <form id="form" autocomplete="off">
+        <label for="user">Username</label>
+        <input id="user" autocomplete="off" placeholder="3–24 letters, digits or underscores" maxlength="24" pattern="[a-zA-Z0-9_]{3,24}" required>
+        <label for="password">Test password</label>
+        <input type="password" id="password" placeholder="At least 12 characters" minlength="12" maxlength="128" autocomplete="new-password" required>
+        <p class="muted" id="tip">Use a new password just for this local test.</p>
+        <p role="alert" id="authError" hidden></p>
+        <button class="primary" type="submit" id="submit" disabled>Create account</button>
+      </form>
+      <p class="fine">Create an account here, then use the desktop client for real cartridge saves. The save lab below uses separate sample data.</p>
+    </section>
+  </div>
+  <div id="desk" hidden>
+    <div class="deskTitle">
+      <div><div class="eyebrow">BN6 &nbsp; / &nbsp; GREGAR US</div><h1>Save slots</h1></div>
+      <div class="identity"><strong id="who"></strong><button class="light" id="logout">Sign out</button></div>
+    </div>
+    <div class="layout">
+      <aside><div id="slots"></div><p class="fine">These are fixture slots for the original save lab. Real cartridge saves are managed in the desktop client.</p></aside>
+      <section class="panel work">
+        <div class="row"><div class="eyebrow" id="active"></div><span id="rev"></span></div>
+        <div id="empty">
+          <h2>New save</h2>
+          <p>Start at the home terminal with 1,000z and one story chip. Your other saves will stay as they are.</p>
+          <button class="primary" id="create">Create test save</button>
+        </div>
+        <div id="filled" hidden>
+          <h2 id="place"></h2>
+          <div class="stats">
+            <div><small>Balance</small><b id="money"></b></div>
+            <div><small>Supplies</small><b id="items"></b></div>
+            <div><small>Story · bound</small><b id="bound"></b></div>
+            <div><small>Earned</small><b id="earned"></b></div>
+          </div>
+          <div class="controls">
+            <button id="travel">Next checkpoint</button>
+            <button id="drop">Simulate drop</button>
+            <button id="buy">Buy supply · 100z</button>
+          </div>
+          <p class="fine">Both chip counts refer to the same test chip. Only earned copies would qualify for trade.</p>
+          <div class="experiment">
+            <div><strong>Lost reply test</strong><p>Spend 100z and cut the connection before the receipt arrives.</p></div>
+            <button id="interrupt">Test disconnect</button>
+          </div>
+        </div>
+        <div id="message" hidden role="status"></div>
+        <button id="retry" class="primary" hidden>Retry same request</button>
+        <section id="journal" hidden>
+          <h3>Recent receipts</h3>
+          <div id="history"></div>
+        </section>
+      </section>
+    </div>
+  </div>
+</main>
+<footer class="wide">Local prototype &nbsp; / &nbsp; Sample progress only &nbsp; / &nbsp; No game connected</footer>
+</body>
+</html>
