@@ -1,4 +1,4 @@
-"""Phase 2 cartridge checkpoint store. Server is the revision authority.
+"""Cartridge checkpoint and character store. Server is the revision authority.
 
 Snapshots are opaque client-supplied SRAM, not proof of legitimate gameplay.
 All metadata and content are committed together in SQLite.
@@ -8,6 +8,7 @@ import binascii
 import hashlib
 import re
 import secrets
+import sqlite3
 from contextlib import closing
 
 from store import GAME, SLOTS, Store, Problem, require, check_slot, fingerprint, stamp
@@ -15,7 +16,7 @@ from store import GAME, SLOTS, Store, Problem, require, check_slot, fingerprint,
 ROM_SHA1 = "89fe0bac4fd3d2ab1d2ca35e87ef8b1294a84cd6"
 FORMAT = "gba-sram-32k-v1"
 SIZE = 32768
-PROTOCOL = 2
+PROTOCOL = 3
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cartridge_journal (
     account INTEGER NOT NULL REFERENCES accounts(id),
@@ -30,6 +31,14 @@ CREATE TABLE IF NOT EXISTS cartridge_journal (
     snapshot BLOB NOT NULL CHECK(length(snapshot)=32768),
     PRIMARY KEY(account,game,slot,rev),
     UNIQUE(account,request_id)
+);
+CREATE TABLE IF NOT EXISTS characters (
+    id INTEGER PRIMARY KEY,
+    account INTEGER NOT NULL REFERENCES accounts(id),
+    game TEXT NOT NULL,
+    slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 3),
+    name TEXT UNIQUE COLLATE NOCASE NOT NULL,
+    UNIQUE(account,game,slot)
 );
 CREATE TABLE IF NOT EXISTS cartridge_leases (
     account INTEGER PRIMARY KEY REFERENCES accounts(id),
@@ -71,7 +80,8 @@ def decode_image(encoded):
 def meta(row):
     if row is None:
         return dict(revision=0, sha256=None, at=None, action=None)
-    return dict(revision=row["rev"], sha256=row["sha256"], at=row["at"], action=row["action"])
+    return dict(revision=row["rev"], sha256=row["sha256"], at=row["at"], action=row["action"],
+                trade_completed=bool(row["reason"] and row["reason"].startswith("trade:")))
 
 
 def identity():
@@ -86,7 +96,7 @@ class CartridgeStore(Store):
 
     @staticmethod
     def head(db, uid, slot):
-        return db.execute("SELECT rev,sha256,at,action FROM cartridge_journal "
+        return db.execute("SELECT rev,sha256,at,action,reason FROM cartridge_journal "
                           "WHERE account=? AND game=? AND slot=? ORDER BY rev DESC LIMIT 1",
                           (uid,GAME,slot)).fetchone()
 
@@ -103,22 +113,50 @@ class CartridgeStore(Store):
                 "Stored checkpoint failed integrity validation. Contact support.", 409)
         return row["snapshot"]
 
+    @staticmethod
+    def character(db, uid, slot):
+        row = db.execute("SELECT name FROM characters WHERE account=? AND game=? AND slot=?",
+                         (uid,GAME,slot)).fetchone()
+        return row["name"] if row else None
+
+    def name_character(self, token, slot, name):
+        check_slot(slot)
+        require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_]{3,24}", name),
+                "Use 3–24 letters, digits or underscores for your character.")
+        with self.transaction(True) as db:
+            uid = self.session(db, token)["id"]
+            existing = self.character(db,uid,slot)
+            if existing is not None:
+                require(existing.casefold()==name.casefold(),
+                        "This slot already has a character name.",409)
+                return dict(slot=slot,character_name=existing)
+            try:
+                db.execute("INSERT INTO characters(account,game,slot,name) VALUES(?,?,?,?)",
+                           (uid,GAME,slot,name))
+            except sqlite3.IntegrityError:
+                raise Problem(409,"That character name is taken.") from None
+            return dict(slot=slot,character_name=name)
+
     def cartridge_slots(self, token):
         with self.transaction() as db:
             account = self.session(db, token)
             return dict(identity(), name=account["name"],
-                        slots=[dict(meta(self.head(db,account["id"],slot)),slot=slot) for slot in SLOTS])
+                        slots=[dict(meta(self.head(db,account["id"],slot)),slot=slot,
+                                    character_name=self.character(db,account["id"],slot))
+                               for slot in SLOTS])
 
     def open_slot(self, token, slot):
         check_slot(slot)
         with self.transaction(True) as db:
             uid = self.session(db, token)["id"]
+            name = self.character(db,uid,slot)
+            require(name is not None,"Choose a character name first.",409)
             head = self.head(db, uid, slot)
             image = self.checked_bytes(self.row(db,uid,slot,head["rev"])) if head else None
             lease = secrets.token_hex(16)
             db.execute("INSERT OR REPLACE INTO cartridge_leases VALUES(?,?,?,?,?)",
                        (uid,fingerprint(token),lease,GAME,slot))
-            result = dict(identity(), slot=slot, lease=lease, **meta(head),
+            result = dict(identity(), slot=slot, lease=lease, character_name=name, **meta(head),
                           image=base64.b64encode(image).decode("ascii") if image is not None else None)
         return result
 
@@ -135,7 +173,13 @@ class CartridgeStore(Store):
     def cartridge_status(self, token, slot, lease):
         with self.transaction() as db:
             uid = self.authorize(db,token,slot,lease)
-            return dict(slot=slot, **meta(self.head(db,uid,slot)))
+            head = self.head(db,uid,slot)
+            result = dict(slot=slot, **meta(head))
+            if result.get("trade_completed"):
+                row = self.row(db,uid,slot,head["rev"])
+                result["source_revision"] = row["source_rev"]
+                result["image"] = base64.b64encode(self.checked_bytes(row)).decode("ascii")
+            return result
 
     @staticmethod
     def insert(db,uid,slot,revision,rid,action,image,source=None,reason=None):

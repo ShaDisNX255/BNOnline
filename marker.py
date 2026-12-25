@@ -1,4 +1,4 @@
-"""Original geometric multiplayer markers; no borrowed game sprites or artwork."""
+"""Original player fallback circles and native-avatar labels."""
 import hashlib
 
 # A tiny generic 3x5 alphanumeric font for the 240x160 overlay.
@@ -14,27 +14,23 @@ FONT=dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_",(
  "011100110101010","111001010010010","010101010101010","010101011001110",
  "000000000000111")))
 
-def draw_marker(rect,x,y,name,facing,moving):
-    # All drawing occurs in the desktop renderer on top of the completed frame.
+def draw_marker(rect,x,y,name,facing,moving,name_only=False):
+    if name_only:
+        draw_name(rect,x,y,name,y-28)
+        return
+    # Native sprite unavailable: show a small, colored position marker
+    # rather than a second character sprite. The projected feet stay anchored.
     shades=((91,223,209),(241,178,94),(188,164,255),(115,198,255),(249,142,175))
     tint=shades[hashlib.sha256(name.casefold().encode()).digest()[0]%len(shades)]
     edge=(14,24,40)
-    # Feet and a simple hover-drone body; intentionally distinct from game sprites.
-    rect(x-5,y-1,11,2,edge)
-    rect(x-3,y-2,7,1,tint)
-    top=y-13
-    rect(x-4,top+2,9,8,edge)
-    rect(x-3,top+1,7,1,edge)
-    rect(x-3,top+3,7,5,tint)
-    rect(x-2,top+2,5,1,tint)
-    rect(x-2,top+8,5,1,tint)
-    # Tiny direction indicator; movement introduces a different thruster shape.
-    rect(x-1,top+4,3,2,edge)
-    dx=(0,1,1,1,0,-1,-1,-1)[facing]
-    rect(x+dx*3-1,top+4,2,1,(255,255,255))
-    if moving:
-        rect(x-2,top+10,2,2,tint)
-        rect(x+1,top+10,2,2,tint)
+    for dy,width in enumerate((3,5,7,7,7,5,3)):
+        rect(x-width//2,y-6+dy,width,1,edge)
+    for dy,width in enumerate((3,5,5,5,3)):
+        rect(x-width//2,y-5+dy,width,1,tint)
+    draw_name(rect,x,y,name,y-7)
+
+def draw_name(rect,x,y,name,top):
+    edge=(14,24,40)
     label=name.upper()[:24]
     width=len(label)*4+2
     left=max(1,min(239-width,x-width//2))

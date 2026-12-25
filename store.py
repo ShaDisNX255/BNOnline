@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 import sqlite3
+import sys
 import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -17,7 +18,9 @@ LOCATIONS = ("Home terminal", "Relay station", "Market plaza", "North gate")
 COST = 100
 ROUNDS = 600_000
 SESSION_HOURS = 8
-DEFAULT_DB = Path(__file__).resolve().parent / "data" / "local.sqlite3"
+DEFAULT_DB = (Path.home()/".bnonline"/"data"/"local.sqlite3"
+              if getattr(sys,"frozen",False)
+              else Path(__file__).resolve().parent/"data"/"local.sqlite3")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
     id INTEGER PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE NOT NULL,
@@ -27,6 +30,13 @@ CREATE TABLE IF NOT EXISTS accounts (
 CREATE TABLE IF NOT EXISTS sessions (
     account INTEGER PRIMARY KEY REFERENCES accounts(id),
     fingerprint BLOB UNIQUE NOT NULL, expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_restrictions (
+    account INTEGER NOT NULL REFERENCES accounts(id),
+    kind TEXT NOT NULL CHECK(kind IN ('mute','ban')),
+    reason TEXT NOT NULL,
+    expires INTEGER,
+    PRIMARY KEY(account,kind)
 );
 CREATE TABLE IF NOT EXISTS access_log (
     id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts(id),
@@ -159,6 +169,10 @@ class Store:
                     raise Problem(409, "That account name is taken.") from None
             else:
                 uid = account["id"]
+            banned = db.execute("SELECT reason FROM chat_restrictions WHERE account=? AND kind='ban' "
+                                "AND (expires IS NULL OR expires>?)",(uid,int(time.time()))).fetchone()
+            if banned:
+                raise Problem(403,"Account banned: "+banned["reason"])
             # A successful sign-in takes over the account. Recheck on every write.
             db.execute("INSERT OR REPLACE INTO sessions VALUES(?,?,?)",
                        (uid, fingerprint(token), int(time.time()) + SESSION_HOURS * 3600))
@@ -171,6 +185,9 @@ class Store:
         row = db.execute("SELECT a.id, a.name FROM accounts a JOIN sessions s ON a.id=s.account "
                          "WHERE s.fingerprint=? AND s.expires>?", (fingerprint(token), int(time.time()))).fetchone()
         require(row, "Session ended. Sign in again. A newer sign-in closes the old session.", 401)
+        banned = db.execute("SELECT 1 FROM chat_restrictions WHERE account=? AND kind='ban' "
+                            "AND (expires IS NULL OR expires>?)",(row["id"],int(time.time()))).fetchone()
+        require(not banned,"Account banned.",401)
         return row
 
     def logout(self, token):

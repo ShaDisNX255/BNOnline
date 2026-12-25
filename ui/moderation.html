@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BNOnline Administration</title>
+<link rel="stylesheet" href="/moderation.css">
+<script src="/moderation.js" defer></script>
+</head>
+<body>
+<header><h1>BNOnline <span>Administration</span></h1><button id="logout" hidden>Lock dashboard</button></header>
+<main>
+<section id="login">
+<h2>Owner access</h2>
+<form id="login-form"><label>Administration token <input id="secret" type="password" required autocomplete="off"></label><button type="submit">Unlock</button></form>
+<p class="note">Use the token configured when starting the server. Player passwords cannot unlock this panel.</p>
+</section>
+<p id="status" role="status"></p>
+<div id="dashboard" hidden>
+<section>
+<div class="section-title"><h2>Online players</h2><strong id="online-count">0</strong></div>
+<div id="online" class="online-list"></div>
+</section>
+<section>
+<div class="section-title"><h2>Chat history</h2><label><input id="live" type="checkbox" checked> Live global feed</label></div>
+<form id="search-form" class="toolbar">
+<label>Channel <select id="scope"><option value="global">Global</option><option value="pm">Private messages</option><option value="all">All messages</option></select></label>
+<label>Search text or character <input id="query" maxlength="120"></label>
+<label>Account filter <input id="account-filter" maxlength="24" placeholder="Account name"></label>
+<label>Message ID <input id="message-id" type="number" min="1"></label>
+<button type="submit">Search / latest</button><button type="button" id="older">Older</button>
+</form>
+<p class="note">Private history is loaded on explicit request and audited. Raw text may include censored content.</p>
+<div class="table-wrap"><table><thead><tr><th>ID</th><th>Time</th><th>Channel</th><th>Sender (account)</th><th>Recipient</th><th>Displayed text</th><th>Original text</th></tr></thead><tbody id="messages"></tbody></table></div>
+</section>
+<div class="grid">
+<section>
+<h2>Accounts</h2>
+<p class="note">Filter by account or character above; select an account to moderate it.</p>
+<div class="table-wrap"><table><thead><tr><th>Account</th><th>Characters</th><th>Online</th><th>Restrictions</th></tr></thead><tbody id="accounts"></tbody></table></div>
+</section>
+<section>
+<h2>Moderation action</h2>
+<form id="action-form" class="stack">
+<label>Account <input id="target" required maxlength="24"></label>
+<label>Action <select id="kind"><option>Warn</option><option>Mute</option><option>Unmute</option><option>Kick</option><option>Ban</option><option>Unban</option></select></label>
+<label>Duration in minutes (0 = permanent; mute/ban only) <input id="minutes" type="number" min="0" max="525600" value="5" required></label>
+<label>Reason <textarea id="reason" required minlength="3" maxlength="180"></textarea></label>
+<button type="submit">Apply action</button>
+</form>
+</section>
+</div>
+<section>
+<h2>Player reports</h2>
+<div class="table-wrap"><table><thead><tr><th>ID</th><th>Reporter</th><th>Message</th><th>Reason</th><th>Status</th><th>Review</th></tr></thead><tbody id="reports"></tbody></table></div>
+<form id="report-form" class="toolbar">
+<label>Report ID <input id="report-id" type="number" required min="1"></label>
+<label>Resolution <select id="resolution"><option value="resolved">Resolved</option><option value="dismissed">Dismissed</option></select></label>
+<label>Note <input id="report-reason" required minlength="3" maxlength="180"></label>
+<button type="submit">Close report</button>
+</form>
+</section>
+<div class="grid">
+<section>
+<h2>Automatic moderation</h2>
+<label class="toggle"><input id="spam" type="checkbox"> Block rapid / repeated messages</label>
+<label class="toggle"><input id="block-links" type="checkbox"> Reject common chat links</label>
+<p class="note">Three rate-limit, repeat or link violations within one minute trigger a five-minute account-wide mute. Up to four messages per eight seconds.</p>
+<h3>Censored words and phrases</h3>
+<form id="term-form" class="toolbar"><label>Term <input id="term" required maxlength="64"></label><button type="submit">Add</button><button type="button" id="remove-term">Remove</button></form>
+<div id="terms" class="term-list"></div>
+</section>
+<section>
+<h2>Moderation history</h2>
+<div class="table-wrap"><table><thead><tr><th>Time</th><th>Account</th><th>Actor</th><th>Action</th><th>Reason</th><th>Expires</th></tr></thead><tbody id="actions"></tbody></table></div>
+</section>
+</div>
+<section>
+<h2>Owner audit log</h2>
+<div class="table-wrap"><table><thead><tr><th>Time</th><th>Action</th><th>Details</th></tr></thead><tbody id="audit"></tbody></table></div>
+</section>
+</div>
+</main>
+</body>
+</html>

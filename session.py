@@ -1,4 +1,4 @@
-"""Authenticated Phase 3 loopback client; upload and presence share one worker."""
+"""Authenticated Phase 4 loopback client; upload and presence share one worker."""
 import base64
 import hashlib
 import http.client
@@ -7,6 +7,7 @@ import re
 import secrets
 import threading
 import time
+from urllib.parse import urlsplit
 
 from cartridge import GAME, FORMAT, SIZE, identity
 from presence import PROTOCOL as PRESENCE_PROTOCOL, MAX_PEERS, valid_position
@@ -18,21 +19,40 @@ class ProtocolError(RuntimeError):
 class Retryable(RuntimeError):
     pass
 
+def server_address(address):
+    # Keep the existing integer-port API for local developer tools.
+    if type(address) is int:
+        address=f"http://127.0.0.1:{address}"
+    parsed=urlsplit(address)
+    if (parsed.scheme not in ("http","https") or not parsed.hostname or
+            parsed.username is not None or parsed.password is not None or
+            parsed.path not in ("","/") or parsed.query or parsed.fragment):
+        raise ValueError("Use an HTTPS server URL (or loopback HTTP for testing).")
+    if parsed.scheme=="http" and parsed.hostname not in ("127.0.0.1","localhost","::1"):
+        raise ValueError("Non-local game servers require HTTPS.")
+    port=parsed.port if parsed.port is not None else (443 if parsed.scheme=="https" else 80)
+    if not 1<=port<=65535:
+        raise ValueError("Invalid server port.")
+    return parsed.scheme,("127.0.0.1" if parsed.scheme=="http" else parsed.hostname),port
+
+
 class Session:
-    def __init__(self,port,username,password):
-        self.port=port
+    def __init__(self,port,username,password,register=False):
+        self.scheme,self.host,self.port=server_address(port)
         self.token=""
         self.lock=threading.Lock()
         self.stop=threading.Event()
         self.wake=threading.Event()
         self.worker=None
         self.slot=None
+        self.character_name=None
         self.lease=None
         self.revision=0
         self.digest=None
         self.last_receipt=None
         self.ack_count=0
         self.pending=None
+        self.trade_sync=None
         self.pose=None
         self.peers=[]
         self.peers_at=0
@@ -42,9 +62,13 @@ class Session:
             self.check_identity(self.request("cartridge/info"))
             if self.request("presence/info").get("protocol")!=PRESENCE_PROTOCOL:
                 raise ProtocolError("Wrong presence protocol.")
+            if self.request("chat/info").get("protocol")!=1:
+                raise ProtocolError("Wrong chat protocol.")
+            if self.request("interactions/info").get("protocol")!=6:
+                raise ProtocolError("Wrong interaction protocol.")
         except ProtocolError as exc:
-            raise ProtocolError("Start the Phase 3 server and try again.") from exc
-        self.token=self.request("login",{"name":username,"password":password})["token"]
+            raise ProtocolError("Incompatible BNOnline server: "+str(exc)) from exc
+        self.token=self.request("register" if register else "login",{"name":username,"password":password})["token"]
         try:
             summary=self.request("cartridge/slots")
             self.check_identity(summary)
@@ -61,10 +85,12 @@ class Session:
     @staticmethod
     def check_identity(summary):
         if any(summary.get(k)!=v for k,v in identity().items()):
-            raise ProtocolError("Start the Phase 3 server for this game.")
+            raise ProtocolError("Start the Phase 6 server for this game.")
 
     def request(self,endpoint,body=None):
-        conn=http.client.HTTPConnection("127.0.0.1",self.port,timeout=2)
+        connection=http.client.HTTPSConnection if self.scheme=="https" else http.client.HTTPConnection
+        # HTTPSConnection uses the system trust store and verifies the host/IP.
+        conn=connection(self.host,self.port,timeout=5 if self.scheme=="https" else 2)
         try:
             headers={"Content-Type":"application/json"}
             if self.token:
@@ -98,6 +124,16 @@ class Session:
             raise ProtocolError("Invalid checkpoint metadata.")
         return rev,digest
 
+    def name_character(self,slot,name):
+        data=self.request("cartridge/name",{"slot":slot,"name":name})
+        assigned=data.get("character_name")
+        if data.get("slot")!=slot or not isinstance(assigned,str) or not re.fullmatch(r"[A-Za-z0-9_]{3,24}",assigned):
+            raise ProtocolError("Unexpected character name.")
+        for item in self.slots:
+            if item["slot"]==slot:
+                item["character_name"]=assigned
+        return assigned
+
     def open_slot(self,slot):
         if self.worker or self.slot is not None:
             raise RuntimeError("A cartridge slot is already open.")
@@ -107,6 +143,9 @@ class Session:
         lease=data.get("lease")
         if data.get("slot")!=slot or not isinstance(lease,str) or not re.fullmatch("[0-9a-f]{32}",lease):
             raise ProtocolError("Unexpected slot session.")
+        name=data.get("character_name")
+        if not isinstance(name,str) or not re.fullmatch(r"[A-Za-z0-9_]{3,24}",name):
+            raise ProtocolError("Unexpected character name.")
         encoded=data.get("image")
         if rev==0:
             if encoded is not None:
@@ -120,6 +159,7 @@ class Session:
             if len(image)!=SIZE or hashlib.sha256(image).hexdigest()!=digest:
                 raise ProtocolError("Server checkpoint failed size or checksum verification.")
         self.slot,self.lease=slot,lease
+        self.character_name=name
         self.revision,self.digest=rev,digest
         self.last_ok=time.monotonic()
         return image
@@ -128,8 +168,8 @@ class Session:
         if len(image)!=SIZE:
             raise ValueError("Invalid SRAM size.")
         with self.lock:
-            if self.state.startswith("Session ended"):
-                # A heartbeat may revoke the session during a running frame.
+            if self.state.startswith("Session ended") or self.trade_sync is not None:
+                # Never upload an old snapshot during trade synchronization.
                 # Leave the server checkpoint untouched; the next frame pauses.
                 return False
             if self.pending is not None or self.slot is None:
@@ -171,8 +211,52 @@ class Session:
             clean.append(dict(pose,name=peer["name"]))
         return clean
 
+    def pending_trade(self):
+        with self.lock:
+            return self.trade_sync
+
+    def finish_trade(self, transfer):
+        with self.lock:
+            if self.trade_sync is not transfer:
+                raise RuntimeError("Trade receipt changed during synchronization.")
+            self.revision,self.digest=transfer[2],transfer[3]
+            self.trade_sync=None
+            self.state="Online"
+            self.last_receipt=self.last_ok=time.monotonic()
+        self.wake.set()
+
+    def fail_trade(self, reason):
+        with self.lock:
+            self.trade_sync=None
+            self.state="Session ended - trade committed; reopen slot"
+            self.peers=[]
+            self.peers_at=0
+        print("Trade stored on server; live synchronization stopped:",reason,flush=True)
+        self.wake.set()
+
+    def fetch_trade(self, expected, observed):
+        data=self.request("cartridge/status",{"slot":self.slot,"lease":self.lease})
+        rev,digest=self.check_meta(data)
+        if (data.get("slot")!=self.slot or data.get("trade_completed") is not True
+                or data.get("source_revision")!=expected[0]
+                or rev!=expected[0]+1 or (rev,digest)!=observed):
+            raise ProtocolError("Trade checkpoint changed. Close and reload.")
+        try:
+            image=base64.b64decode(data["image"],validate=True)
+        except (KeyError,TypeError,ValueError):
+            raise ProtocolError("Invalid trade checkpoint.") from None
+        if len(image)!=SIZE or hashlib.sha256(image).hexdigest()!=digest:
+            raise ProtocolError("Trade checkpoint failed integrity validation.")
+        with self.lock:
+            if self.pending is not None or (self.revision,self.digest)!=expected:
+                raise ProtocolError("Local checkpoint changed during trade. Reopen slot.")
+            self.trade_sync=(expected[0],expected[1],rev,digest,image)
+            self.state="Applying trade"
+
     def tick(self):
         with self.lock:
+            if self.trade_sync is not None or self.state.startswith("Session ended"):
+                return
             pending=self.pending
             expected=(self.revision,self.digest)
             pose=self.pose
@@ -196,6 +280,9 @@ class Session:
             else:
                 data=self.request("presence",{"slot":self.slot,"lease":self.lease,"position":pose})
                 if data.get("slot")!=self.slot or self.check_meta(data)!=expected:
+                    if data.get("slot")==self.slot and data.get("trade_completed") is True:
+                        self.fetch_trade(expected,self.check_meta(data))
+                        return
                     raise ProtocolError("Server checkpoint changed. Close and reload.")
                 peers=self.parse_peers(data)
                 with self.lock:

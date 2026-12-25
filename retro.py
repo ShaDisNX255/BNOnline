@@ -56,6 +56,7 @@ class Core:
         self.stop_requested = False
         self.started = self.loaded = False
         self.ram_maps = {}
+        self.cart_map = None
         self.options = {b"mgba_use_bios": b"OFF", b"mgba_skip_bios": b"OFF",
                         b"mgba_frameskip": b"disabled"}
         for name, result, args in [
@@ -136,12 +137,15 @@ class Core:
             if cmd == (36 | 0x10000) and data:  # SET_MEMORY_MAPS
                 maps=C.cast(data,C.POINTER(MemoryMap)).contents
                 self.ram_maps={}
+                self.cart_map=None
                 if maps.count>64 or not maps.descriptors:
                     return False
                 # Copy only the exact, documented GBA work RAM descriptors.
                 # The descriptor array itself is temporary stack storage in mGBA.
                 for i in range(maps.count):
                     d=maps.descriptors[i]
+                    if d.start==0x08000000 and d.ptr and d.offset==0:
+                        self.cart_map=(int(d.ptr),int(d.length))
                     expected={0x02000000:0x40000,0x03000000:0x8000}.get(d.start)
                     if expected and d.ptr and d.offset==0 and d.length==expected and not d.disconnect:
                         self.ram_maps[d.start]=(int(d.ptr),int(d.length))
@@ -186,6 +190,7 @@ class Core:
         # The mGBA libretro core defers connecting cartridge save RAM until
         # its first retro_run. Populate it immediately after retro_load_game.
         self.ram_maps={}
+        self.cart_map=None
         buffer = C.create_string_buffer(rom)
         self.rom = buffer
         game = Game(None, C.addressof(buffer), len(rom), None)
@@ -226,6 +231,153 @@ class Core:
                 return C.string_at(ptr+address-base,size)
         raise ValueError("RAM field outside an exported work RAM region.")
 
+    def autosave_mailbox(self,value):
+        """One documented scratch word, outside the game's saved work RAM."""
+        address=0x0203FFF0
+        if value not in (0,0x424E5301):
+            raise ValueError("Invalid autosave mailbox command.")
+        self.read_ram(address,4)
+        ptr,length=self.ram_maps.get(0x02000000,(0,0))
+        if not ptr or length!=0x40000:
+            raise ValueError("Autosave requires the verified EWRAM mapping.")
+        C.memmove(ptr+address-0x02000000,value.to_bytes(4,"little"),4)
+
+    def apply_trade(self, changes, before, after):
+        """Apply only prevalidated chip fields and the committed SRAM image.
+        Must run on the emulation thread between retro_run calls.
+        """
+        pointer,size=self.save_region()
+        if size!=32768 or len(before)!=size or len(after)!=size or self.snapshot()!=before:
+            raise ValueError("Local SRAM changed since the trade was confirmed.")
+        addresses=[]
+        for address,old,new in changes:
+            if len(old)!=len(new) or not old or self.read_ram(address,len(old))!=old:
+                raise ValueError("Live chip fields changed since the trade was confirmed.")
+            for base,(ptr,length) in self.ram_maps.items():
+                if base==0x02000000 and base<=address and address+len(old)<=base+length:
+                    addresses.append((ptr+address-base,new))
+                    break
+            else:
+                raise ValueError("Trade field outside verified work RAM.")
+        # The emulator is stopped between frames; no game logic can observe
+        # a half-applied exchange. Failure leaves the client paused to reload.
+        for address,data in addresses:
+            C.memmove(address,data,len(data))
+        C.memmove(pointer,after,size)
+        if self.snapshot()!=after or any(self.read_ram(a,len(new))!=new for a,_,new in changes):
+            raise ValueError("Trade write verification failed; reopen the server slot.")
+
+    def private_rom_alias(self):
+        if not self.loaded or not self.cart_map:
+            return False
+
+        ptr, length = self.cart_map
+        if length != 0x1000000:
+            return False
+
+        if getattr(self, "_verified_cart_map", None) == self.cart_map:
+            return True
+
+        if ptr != C.addressof(self.rom):
+            if os.name != "nt" or self.version != "0.11-199-0756cfb":
+                return False
+
+            class MemoryInfo(C.Structure):
+                _fields_ = [
+                    ("BaseAddress", P),
+                    ("AllocationBase", P),
+                    ("AllocationProtect", U),
+                    ("PartitionId", C.c_uint16),
+                    ("RegionSize", SZ),
+                    ("State", U),
+                    ("Protect", U),
+                    ("Type", U),
+                ]
+
+            info = MemoryInfo()
+            query = C.WinDLL("kernel32").VirtualQuery
+            query.argtypes = [P, P, SZ]
+            query.restype = SZ
+
+            if query(ptr, C.byref(info), C.sizeof(info)) != C.sizeof(info):
+                return False
+
+            if (
+                info.BaseAddress != ptr
+                or info.AllocationBase != ptr
+                or info.RegionSize < length
+                or info.State != 0x1000
+                or info.Protect != 0x04
+                or info.Type != 0x20000
+            ):
+                return False
+
+            if C.string_at(ptr, length) != self.rom.raw[:-1]:
+                return False
+
+        self._verified_cart_map = self.cart_map
+        return True
+
+    def allocate_native_peer(self,script,script_index,reserve):
+        """Reserve a free native NPC object for a private extension script.
+
+        This is called between retro_run calls only, on the verified core.
+        It never writes to an existing live object or to cartridge save RAM.
+        """
+        if self.version!="0.11-199-0756cfb" or not self.private_rom_alias():
+            return None
+        if not (0x08800000<=script<0x09000000 and script%4==0 and 0<=script_index<256 and 0<=reserve<16):
+            return None
+        if C.string_at(self.cart_map[0]+script-0x08000000,1)!=b"\x09":
+            return None
+        mapping=self.ram_maps.get(0x02000000)
+        if not mapping or mapping[1]!=0x40000:
+            return None
+        base=mapping[0]
+        bitmap_ptr=base+0x10E0
+        bitmap=int.from_bytes(C.string_at(bitmap_ptr,4),"little")
+        free=[]
+        for i in range(16):
+            ptr=base+0x57B0+i*0xD8
+            header=C.string_at(ptr,4)
+            mask=0x80000000>>i
+            # Both native occupancy representations must agree. Keep the
+            # engine-initialized type/sprite offset and list index intact.
+            if header[3]!=i or bool(header[0]&1)!=bool(bitmap&mask):
+                return None
+            if not bitmap&mask and header[0]==0:
+                free.append((ptr,mask))
+        if len(free)<=reserve:
+            return None
+        ptr,mask=free[0]
+        # Initialize only the unused object header and its pre-sprite fields.
+        # The engine handles sprite initialization through the script at +0x60.
+        payload=bytearray(0x9C)
+        payload[0x10-4]=script_index
+        payload[0x60-4:0x64-4]=script.to_bytes(4,"little")
+        C.memmove(ptr+4,bytes(payload),len(payload))
+        C.memmove(ptr,b"\x09\x00",2)
+        C.memmove(bitmap_ptr,(bitmap|mask).to_bytes(4,"little"),4)
+        return True
+
+    def write_rom_extension(self, address, data):
+        if not self.private_rom_alias():
+            return False
+
+        if not isinstance(data, bytes) or not (
+            0 < len(data) <= 16
+            and 0x08800000 <= address
+            and address + len(data) <= 0x09000000
+        ):
+            raise ValueError("Write outside private ROM extension.")
+
+        C.memmove(
+            self.cart_map[0] + address - 0x08000000,
+            data,
+            len(data)
+        )
+        return True
+
     def check(self):
         if self.error is not None:
             raise RuntimeError(f"Core callback failed: {self.error}") from self.error
@@ -239,6 +391,7 @@ class Core:
             self.lib.retro_unload_game()
             self.loaded = False
             self.ram_maps={}
+            self.cart_map=None
         if self.started:
             self.lib.retro_deinit()
             self.started = False
