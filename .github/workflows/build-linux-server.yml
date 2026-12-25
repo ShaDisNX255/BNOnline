@@ -1,0 +1,29 @@
+name: Build BNOnline Linux Server
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: pip install pyinstaller==6.22.3 pillow
+
+      - name: Compile server
+        run: python -m PyInstaller --onefile --name BNOnlineServer --add-data "ui:ui" server.py
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BNOnlineServer-Linux
+          path: dist/BNOnlineServer
