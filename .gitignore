@@ -1,7 +1,9 @@
 data/
-runtime/*.dll
-runtime/system/
-runtime/downloads.jsonl
+runtime/
+Tango-BNOnline/
+build/
+dist/
+*.spec
 *.sav
 *.gba
 *.nds
