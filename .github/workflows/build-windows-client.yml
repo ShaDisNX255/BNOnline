@@ -1,0 +1,85 @@
+name: Build BNOnline Windows Client
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: tangobattle/tango
+          ref: b387dc3ec9e8b3d9d4f01d423afda70a78607dbe
+          path: Tango-BNOnline
+          submodules: recursive
+
+      - name: Apply BNOnline Tango modifications
+        run: git -C Tango-BNOnline apply --verbose "$env:GITHUB_WORKSPACE\patches\Tango-BNOnline.patch"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ github.token }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Ninja
+        run: choco install ninja -y
+
+      - name: Archive modified Tango source
+        run: tar -czf "$env:RUNNER_TEMP\Tango-BNOnline-source.tar.gz" --exclude=.git -C Tango-BNOnline .
+
+      - name: Build Tango
+        working-directory: Tango-BNOnline
+        run: cargo build --locked --release --bin tango --no-default-features --features gamesupport-bn6
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install Python dependencies
+        run: pip install pyinstaller==6.22.3 pillow
+
+      - name: Download verified runtime libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download runtime-v1 --pattern SDL2.dll --pattern mgba_libretro.dll --dir runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-Content patches/windows-runtime.sha256 | ForEach-Object {
+              $expected, $name = $_ -split '\s+', 2
+              $actual = (Get-FileHash "runtime\$name" -Algorithm SHA256).Hash
+              if ($actual -ne $expected) {
+                  throw "Runtime hash mismatch: $name"
+              }
+          }
+
+      - name: Compile BNOnline
+        run: python -m PyInstaller --onefile --name BNOnline --add-binary "runtime/SDL2.dll:runtime" --add-binary "runtime/mgba_libretro.dll:runtime" --add-data "Tango-BNOnline/target/release/tango.exe:tango" --add-data "assets:assets" --add-data "ui:ui" client.py
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: BNOnline-Windows
+          path: dist/BNOnline.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Tango-BNOnline-Source
+          path: ${{ runner.temp }}/Tango-BNOnline-source.tar.gz
+          if-no-files-found: error

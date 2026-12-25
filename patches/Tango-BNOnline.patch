@@ -1,0 +1,271 @@
+diff --git a/tango/src/app/fight.rs b/tango/src/app/fight.rs
+index 2abc958c1..84801af64 100644
+--- a/tango/src/app/fight.rs
++++ b/tango/src/app/fight.rs
+@@ -150,6 +150,19 @@ impl App {
+         if let Some(key) = fetch {
+             self.fetch_patch(key);
+         }
++        if super::bnonline_mode()
++            && matches!(self.fight.state.phase, Phase::Lobby { .. })
++            && !self.fight.state.handoff_pending()
++            && self.can_play()
++            && self.verdict() == Some(compat::Verdict::Compatible)
++        {
++            // Ready toggles if called twice, so only commit the snapshot once.
++            let ready = self.fight.state.ready_view();
++            if !ready.local_ready && !ready.match_ready {
++                log::info!("BNOnline: automatically committing battle snapshot");
++                self.ready();
++            }
++        }
+     }
+ 
+     fn default_match_type(&mut self) {
+@@ -197,6 +210,10 @@ impl App {
+                 }
+                 Err(e) => {
+                     log::error!("the match didn't start: {e}");
++                    if super::bnonline_mode() {
++                        let _ = slint::quit_event_loop();
++                        return;
++                    }
+                     let title = t!(&app.config.language, "session-failed");
+                     app.tell(title, e.to_string());
+                 }
+@@ -297,6 +314,11 @@ impl App {
+             return;
+         };
+         log::info!("the lobby ended: {error}");
++        if super::bnonline_mode() {
++            self.leave();
++            let _ = slint::quit_event_loop();
++            return;
++        }
+         let lang = &self.config.language;
+         let (title, body) = match error {
+             tango_lobby::Error::PeerDisconnected => (t!(lang, "session-results-disconnected"), String::new()),
+diff --git a/tango/src/app/mod.rs b/tango/src/app/mod.rs
+index dcdb2d62f..ec9a7311e 100644
+--- a/tango/src/app/mod.rs
++++ b/tango/src/app/mod.rs
+@@ -43,6 +43,14 @@ use tango_window::{AppWindow, GameTile, LobbyView, PlayState, PlayView, SaveRow,
+ use tayne::input::Bound;
+ use web_time::Instant;
+ 
++/// Automatically connect only in the private BNOnline battle process.
++fn bnonline_mode() -> bool {
++    #[cfg(desktop)]
++    { std::env::var_os("BNONLINE_TANGO_DATA").is_some() }
++    #[cfg(not(desktop))]
++    { false }
++}
++
+ /// How often the repository is asked for new patches.
+ const PATCH_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+ 
+@@ -300,9 +308,11 @@ impl App {
+                     with(&me, |app| app.fetch_index())
+                 });
+             app.decode_logos();
+-            app.check_for_update();
++            if !cfg!(desktop) || std::env::var_os("BNONLINE_TANGO_DATA").is_none() {
++                app.check_for_update();
++            }
+             #[cfg(desktop)]
+-            {
++            if std::env::var_os("BNONLINE_TANGO_DATA").is_none() {
+                 let me = app.me.clone();
+                 app.presence
+                     .start(slint::TimerMode::Repeated, Duration::from_secs(1), move || {
+@@ -402,6 +412,36 @@ impl App {
+             app.fetch_missing_patch();
+             app.show();
+             app.resume_watch();
++            if first && bnonline_mode() {
++                // The original join command only filled the text field. Wait
++                // for the isolated ROM/save catalog before beginning the link.
++                let valid_link = match tango_lobby::LinkIdent::parse(app.fight.code.trim()) {
++                    Some(tango_lobby::LinkIdent::Direct(_)) => true,
++                    Some(tango_lobby::LinkIdent::Matchmaking(code)) => {
++                        std::env::var_os("BNONLINE_TANGO_MATCHMAKING").is_some()
++                            && code.strip_prefix("bno-").is_some_and(|key|
++                                key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()))
++                    }
++                    None => false,
++                };
++                if !app.can_play() || !valid_link {
++                    log::error!("BNOnline: missing battle save, ROM, or permitted link");
++                    let _ = slint::quit_event_loop();
++                    return;
++                }
++                log::info!("BNOnline: connecting automatically");
++                app.start_fight();
++                let me = app.me.clone();
++                slint::Timer::single_shot(Duration::from_secs(60), move || {
++                    with(&me, |app| {
++                        if app.games_begun == 0 {
++                            log::error!("BNOnline: battle startup timed out");
++                            let _ = slint::quit_event_loop();
++                        }
++                    });
++                });
++                return;
++            }
+             if first && app.screen == Screen::Play && matches!(app.over, Over::Nothing) {
+                 app.focus_save();
+             }
+diff --git a/tango/src/app/running.rs b/tango/src/app/running.rs
+index f1950da72..2cac3d278 100644
+--- a/tango/src/app/running.rs
++++ b/tango/src/app/running.rs
+@@ -408,6 +408,13 @@ impl App {
+         if let Some(results) = results {
+             self.show_results(results);
+         }
++        // The native session has ended and its workers have been joined.
++        // Briefly retain its result screen, then return to the story client.
++        if super::bnonline_mode() {
++            slint::Timer::single_shot(std::time::Duration::from_secs(3), || {
++                let _ = slint::quit_event_loop();
++            });
++        }
+     }
+ 
+     /// The session's frame is in. Whether the game is still on.
+diff --git a/tango/src/bindings.rs b/tango/src/bindings.rs
+index 76d8f5eaf..09e281482 100644
+--- a/tango/src/bindings.rs
++++ b/tango/src/bindings.rs
+@@ -140,6 +140,56 @@ impl Button {
+ /// What presses each button.
+ pub type Mapping = Bindings<Button>;
+ 
++/// Import the BNOnline launcher's physical keys and SDL GameController IDs.
++/// Explicit empty lists preserve unbound controls and avoid extra shortcuts.
++#[cfg(desktop)]
++pub fn bnonline_mapping(raw: &str) -> Result<Mapping, String> {
++    use anypad::{Axis, Button as Pad};
++    use tayne::input::Dir;
++    let bindings: std::collections::HashMap<String, (Option<String>, Option<u32>)> =
++        serde_json::from_str(raw).map_err(|e| e.to_string())?;
++    let mut mapped = Mapping::default();
++    for &button in Button::ALL {
++        while !mapped.of(button).is_empty() {
++            mapped.remove(button, 0);
++        }
++        if let Some((key, pad)) = bindings.get(button.name()) {
++            if let Some(key) = key {
++                mapped.add(button, Input::key(key.as_str()));
++            }
++            if let Some(pad) = pad {
++                let input = match *pad {
++                    0 => Input::Button(Pad::South),
++                    1 => Input::Button(Pad::East),
++                    2 => Input::Button(Pad::West),
++                    3 => Input::Button(Pad::North),
++                    4 => Input::Button(Pad::Back),
++                    6 => Input::Button(Pad::Start),
++                    7 => Input::Button(Pad::LeftStick),
++                    8 => Input::Button(Pad::RightStick),
++                    9 => Input::Button(Pad::LeftShoulder),
++                    10 => Input::Button(Pad::RightShoulder),
++                    11 => Input::Button(Pad::DPadUp),
++                    12 => Input::Button(Pad::DPadDown),
++                    13 => Input::Button(Pad::DPadLeft),
++                    14 => Input::Button(Pad::DPadRight),
++                    100 => Input::left_stick(Direction::Up),
++                    101 => Input::left_stick(Direction::Down),
++                    102 => Input::left_stick(Direction::Left),
++                    103 => Input::left_stick(Direction::Right),
++                    104 | 105 => Input::Axis {
++                        axis: if *pad == 104 { Axis::LeftTrigger } else { Axis::RightTrigger },
++                        dir: Dir::Positive,
++                    },
++                    _ => return Err("Unsupported BNOnline gamepad binding".into()),
++                };
++                mapped.add(button, input);
++            }
++        }
++    }
++    Ok(mapped)
++}
++
+ /// The console's buttons held, as the session takes them.
+ pub fn joyflags(mapping: &Mapping, down: &Down) -> u32 {
+     mapping.held(down).fold(0, |flags, button| flags | button.bit())
+diff --git a/tango/src/config.rs b/tango/src/config.rs
+index f344fccb1..1383255b6 100644
+--- a/tango/src/config.rs
++++ b/tango/src/config.rs
+@@ -240,6 +240,25 @@ fn opponent_view<'de, D: serde::Deserializer<'de>>(d: D) -> Result<OpponentView,
+ impl Config {
+     #[cfg(desktop)]
+     pub fn load(storage: &dyn Storage) -> Config {
++        // Use BNOnline's disposable library directory for battle data.
++        // Leave the user's ordinary Tango config, saves and cache untouched.
++        if let Some(data) = std::env::var_os("BNONLINE_TANGO_DATA") {
++            let mut config = Config::read(storage, None, PathBuf::from(data));
++            config.host.nickname = Some(std::env::var("BNONLINE_TANGO_NICKNAME")
++                .unwrap_or_else(|_| "BNOnline".to_string()));
++            config.set_patch_updates(false);
++            if let Ok(endpoint) = std::env::var("BNONLINE_TANGO_MATCHMAKING") {
++                config.library.matchmaking_endpoint = endpoint;
++            }
++            if let Ok(raw) = std::env::var("BNONLINE_TANGO_BINDINGS") {
++                config.host.input_mapping = crate::bindings::bnonline_mapping(&raw)
++                    .unwrap_or_else(|e| {
++                        eprintln!("BNOnline controls: {e}");
++                        std::process::exit(2);
++                    });
++            }
++            return config;
++        }
+         let dirs = directories_next::ProjectDirs::from("net", "n1gp", "Tango");
+         let path = dirs.as_ref().map(|d| d.config_dir().join("config.json"));
+         // (Linux may have none registered. Not beside the program instead: an
+diff --git a/tango/src/lib.rs b/tango/src/lib.rs
+index 333153d8e..180b6b8da 100644
+--- a/tango/src/lib.rs
++++ b/tango/src/lib.rs
+@@ -62,10 +62,24 @@ enum Command {
+     /// Open the lobby for the given netplay link code. Used by
+     /// `tango://join/<code>` style URI handlers and Discord "Join Game".
+     Join { link_code: String },
++    /// Start an isolated BNOnline battle window (local integration).
++    Bnonline { link_code: String },
+ }
+ 
+ #[cfg(desktop)]
+ pub fn main() {
++    // BNOnline owns the lifetime of its private battle window.
++    if std::env::args().nth(1).as_deref() == Some("bnonline") {
++        if std::env::var_os("BNONLINE_TANGO_DATA").is_none() {
++            eprintln!("BNOnline battle data directory is required");
++            std::process::exit(2);
++        }
++        if let Err(e) = run_app() {
++            eprintln!("BNOnline battle window exited with an error: {e}");
++            std::process::exit(1);
++        }
++        return;
++    }
+     // (Before anything else, in the supervisor and the child alike.)
+     kickup::Startup::default()
+         // The player is asked again about an update that didn't go in.
+@@ -256,9 +270,13 @@ fn run_app() -> Result<(), Error> {
+     // Native crashes (in the emulators' or the network's C code) are
+     // written out by the supervisor, if one started this process; Rust
+     // panics are logged. Left installed for the life of the process.
+-    std::mem::forget(platform::crash::client::install(platform::crash::client::connect()));
++    if std::env::var_os("BNONLINE_TANGO_DATA").is_none() {
++        std::mem::forget(platform::crash::client::install(platform::crash::client::connect()));
++    }
+     let args = <Args as clap::Parser>::parse();
+-    let link_code = args.command.map(|Command::Join { link_code }| link_code);
++    let link_code = args.command.map(|command| match command {
++        Command::Join { link_code } | Command::Bnonline { link_code } => link_code,
++    });
+     let threads = tokio::runtime::Runtime::new()?;
+     let _threads = threads.enter();
+     let mut config = config::Config::load(&library::STORAGE);
